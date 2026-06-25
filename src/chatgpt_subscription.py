@@ -299,17 +299,67 @@ def to_http_exception(exc: Exception) -> HTTPException:
     return HTTPException(502, str(exc))
 
 
+def _coerce_message_text(content) -> str:
+    if isinstance(content, list):
+        return "\n".join(
+            str(part.get("text") or part.get("content") or "")
+            for part in content
+            if isinstance(part, dict)
+        )
+    return "" if content is None else str(content)
+
+
 def build_responses_input(messages: list[dict]) -> list[dict]:
+    """Convert OpenAI chat messages into Responses-API input items.
+
+    Plain text maps to input_text/output_text. Tool round-trips are preserved so
+    multi-step function calling works statelessly (store=False replays the whole
+    conversation each turn):
+      - assistant messages carrying ``tool_calls`` emit one ``function_call``
+        item per call (plus any assistant text),
+      - ``role:"tool"`` results emit a ``function_call_output`` item keyed by the
+        same ``call_id``.
+    Without this the tool history would collapse to prose and the model would
+    lose track of what it already called.
+    """
     input_items: list[dict] = []
     for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
         role = msg.get("role") or "user"
+
+        tool_calls = msg.get("tool_calls")
+        if role == "assistant" and isinstance(tool_calls, list) and tool_calls:
+            text = _coerce_message_text(msg.get("content"))
+            if text.strip():
+                input_items.append({"role": "assistant", "content": [{"type": "output_text", "text": text}]})
+            for tc in tool_calls:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                args = fn.get("arguments")
+                if not isinstance(args, str):
+                    try:
+                        args = json.dumps(args or {})
+                    except Exception:
+                        args = "{}"
+                input_items.append({
+                    "type": "function_call",
+                    "call_id": tc.get("id") or tc.get("call_id") or "",
+                    "name": fn.get("name") or tc.get("name") or "",
+                    "arguments": args or "{}",
+                })
+            continue
+
         if role == "tool":
-            role = "user"
-        content = msg.get("content")
-        if isinstance(content, list):
-            text = "\n".join(str(part.get("text") or part.get("content") or "") for part in content if isinstance(part, dict))
-        else:
-            text = "" if content is None else str(content)
+            input_items.append({
+                "type": "function_call_output",
+                "call_id": msg.get("tool_call_id") or msg.get("call_id") or "",
+                "output": _coerce_message_text(msg.get("content")),
+            })
+            continue
+
+        text = _coerce_message_text(msg.get("content"))
         input_type = "output_text" if role == "assistant" else "input_text"
         input_items.append({"role": role, "content": [{"type": input_type, "text": text}]})
     return input_items

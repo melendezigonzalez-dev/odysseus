@@ -830,6 +830,37 @@ def _chatgpt_subscription_instructions(messages: List[Dict]) -> str:
     return "You are a helpful AI assistant."
 
 
+def _build_responses_tools(tools: Optional[List[Dict]]) -> List[Dict]:
+    """Convert OpenAI Chat-Completions tool schemas to OpenAI Responses-API
+    function tools.
+
+    Chat Completions nests the schema under a "function" key; the Responses API
+    expects name/description/parameters flattened onto the tool object. Already
+    flattened function tools and built-in tools (image_generation, web_search,
+    etc.) pass through unchanged.
+    """
+    out: List[Dict] = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        if t.get("type") == "function" and isinstance(t.get("function"), dict):
+            fn = t["function"]
+            entry: Dict = {
+                "type": "function",
+                "name": fn.get("name"),
+                "description": fn.get("description", "") or "",
+                "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+            }
+            if fn.get("strict") is not None:
+                entry["strict"] = fn["strict"]
+            out.append(entry)
+        elif t.get("type") == "function" and t.get("name"):
+            out.append(t)  # already in Responses shape
+        elif t.get("type"):
+            out.append(t)  # built-in tool — pass through
+    return out
+
+
 def _build_chatgpt_responses_payload(
     model: str,
     messages: List[Dict],
@@ -837,6 +868,7 @@ def _build_chatgpt_responses_payload(
     max_tokens: int,
     *,
     stream: bool = False,
+    tools: Optional[List[Dict]] = None,
 ) -> Dict:
     from src.chatgpt_subscription import build_responses_input
 
@@ -848,6 +880,12 @@ def _build_chatgpt_responses_payload(
         "stream": stream,
         "store": False,
     }
+    # Declare tools so the Codex backend can issue function calls (it never does
+    # if the tools array is absent). The SSE parser below surfaces the resulting
+    # function_call events as the standard {"type":"tool_calls"} chunk.
+    responses_tools = _build_responses_tools(tools)
+    if responses_tools:
+        payload["tools"] = responses_tools
     if not _restricts_temperature(model):
         payload["temperature"] = temperature
     # ChatGPT Subscription Codex API does not support max_output_tokens —
@@ -1858,7 +1896,7 @@ async def stream_llm(url: str, model: str, messages: List[Dict], temperature: fl
     elif provider == "chatgpt-subscription":
         target_url = _normalize_chatgpt_subscription_url(url)
         h = _provider_headers(provider, headers)
-        payload = _build_chatgpt_responses_payload(model, messages_copy, temperature, max_tokens, stream=True)
+        payload = _build_chatgpt_responses_payload(model, messages_copy, temperature, max_tokens, stream=True, tools=tools)
     else:
         target_url = url
         payload = {
@@ -1910,6 +1948,26 @@ async def stream_llm(url: str, model: str, messages: List[Dict], temperature: fl
         event_name = ""
         input_tokens = 0
         output_tokens = 0
+        # Responses-API function calls stream as output items. Accumulate them by
+        # item_id, then emit the standard {"type":"tool_calls"} chunk (same shape
+        # the Anthropic/Ollama branches use) so the agent loop can execute them.
+        # The emitted call "id" is the Responses `call_id` — what a
+        # function_call_output must reference on the next turn.
+        _codex_tool_items: Dict[str, Dict] = {}
+        _codex_tool_order: List[str] = []
+
+        def _emit_codex_tool_calls():
+            if not _codex_tool_items:
+                return None
+            calls = [
+                _codex_tool_items[i]
+                for i in _codex_tool_order
+                if i in _codex_tool_items and _codex_tool_items[i].get("name")
+            ]
+            if not calls:
+                return None
+            return f'data: {json.dumps({"type": "tool_calls", "calls": calls})}\n\n'
+
         try:
             client = _get_http_client()
             async with client.stream('POST', target_url, json=payload, headers=h, timeout=stream_timeout) as r:
@@ -1939,7 +1997,39 @@ async def stream_llm(url: str, model: str, messages: List[Dict], temperature: fl
                         delta = data.get("delta") or ""
                         if delta:
                             yield f'data: {json.dumps({"delta": delta})}\n\n'
+                    elif evt == "response.output_item.added":
+                        item = data.get("item") or {}
+                        if item.get("type") == "function_call":
+                            iid = item.get("id") or item.get("call_id") or f"fc_{len(_codex_tool_order)}"
+                            _codex_tool_items[iid] = {
+                                "id": item.get("call_id") or iid,
+                                "name": item.get("name") or "",
+                                "arguments": item.get("arguments") or "",
+                            }
+                            _codex_tool_order.append(iid)
+                    elif evt == "response.function_call_arguments.delta":
+                        iid = data.get("item_id")
+                        if iid in _codex_tool_items:
+                            _codex_tool_items[iid]["arguments"] += data.get("delta") or ""
+                    elif evt == "response.function_call_arguments.done":
+                        iid = data.get("item_id")
+                        if iid in _codex_tool_items and isinstance(data.get("arguments"), str):
+                            _codex_tool_items[iid]["arguments"] = data.get("arguments")
+                    elif evt == "response.output_item.done":
+                        item = data.get("item") or {}
+                        if item.get("type") == "function_call":
+                            iid = item.get("id") or item.get("call_id") or ""
+                            if iid in _codex_tool_items:
+                                if item.get("call_id"):
+                                    _codex_tool_items[iid]["id"] = item["call_id"]
+                                if item.get("name"):
+                                    _codex_tool_items[iid]["name"] = item["name"]
+                                if isinstance(item.get("arguments"), str) and item.get("arguments"):
+                                    _codex_tool_items[iid]["arguments"] = item["arguments"]
                     elif evt == "response.completed":
+                        tc_event = _emit_codex_tool_calls()
+                        if tc_event:
+                            yield tc_event
                         usage = (data.get("response") or {}).get("usage") or data.get("usage") or {}
                         input_tokens = usage.get("input_tokens") or usage.get("prompt_tokens") or input_tokens
                         output_tokens = usage.get("output_tokens") or usage.get("completion_tokens") or output_tokens
@@ -1952,6 +2042,11 @@ async def stream_llm(url: str, model: str, messages: List[Dict], temperature: fl
                         text = err.get("message") if isinstance(err, dict) else str(err or "ChatGPT Subscription request failed")
                         yield f'event: error\ndata: {json.dumps({"status": 502, "text": text})}\n\n'
                         return
+                # Stream ended without an explicit response.completed — still
+                # surface any tool calls accumulated before closing.
+                tc_event = _emit_codex_tool_calls()
+                if tc_event:
+                    yield tc_event
                 yield "data: [DONE]\n\n"
         except (httpx.ConnectError, httpx.ConnectTimeout) as e:
             _cooled = _mark_host_dead(target_url)

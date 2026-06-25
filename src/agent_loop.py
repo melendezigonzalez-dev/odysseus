@@ -644,6 +644,11 @@ _API_HOSTS = frozenset([
     "api.perplexity.ai", "api.x.ai",
     "ollama.com", "api.venice.ai", "api.kimi.com",
     "api.githubcopilot.com",
+    # ChatGPT Subscription / Codex backend. Tool-call execution over this
+    # provider is wired in llm_core (Responses-API function_call events), so
+    # treat it as a tool-capable API host rather than relying on model-name
+    # keyword heuristics (e.g. a "codex-*" model that lacks a gpt-5 token).
+    "chatgpt.com",
 ])
 _MCP_KEYWORDS = frozenset(["mcp", "browse", "browser", "website", "calendar", "event", "email",
                            "gmail", "screenshot", "navigate", "click", "miniflux", "rss", "feed"])
